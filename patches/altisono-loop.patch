@@ -1,0 +1,225 @@
+--- a/src/Grain.cpp
++++ b/src/Grain.cpp
+@@ -13,6 +13,12 @@
+ 
+ using namespace Internal;
+ 
++namespace {
++// Source frames. A request that carries on from bw_next differs from one of the two nominal hops below by rounding
++// only, whatever the speed and pitch changes between. A loop wrap differs by the loop length, so by at least one frame.
++constexpr double jumpThreshold = .5;
++} // namespace
++
+ Grain::Grain(int log2SynthesisHop, int channelCount) :
+ 	channelCount(channelCount),
+ 	log2TransformLength(log2SynthesisHop + 3)
+@@ -33,6 +39,7 @@
+ 	const auto unitHop = (1 << log2SynthesisHop) * resampleOperations.setup(sampleRates, request.pitch, request.resampleMode);
+ 
+ 	requestHop = request.position - previous.request.position;
++	jumped = false;
+ 
+ 	if (instrumentation.firstGrain)
+ 		instrumentation.log("Stretcher: sampleRates=[%d, %d] channelCount=%d  synthesisHop=%d", sampleRates.input, sampleRates.output, inputCopy.cols(), 1 << log2TransformLength >> 3);
+@@ -43,6 +50,18 @@
+ 
+ 	if (std::isnan(requestHop) || request.reset)
+ 		requestHop = request.speed * unitHop;
++	else if (!std::isnan(previous.request.position))
++	{
++		// A jump (a loop wrap) is a hop that fits neither this grain's speed and pitch nor the previous grain's,
++		// whose values bw_next used. Such a hop says nothing about the audio's phase advance, so the grain
++		// follows on from the previous one at the nominal hop.
++		const auto previousHop = previous.request.speed * (unitHop * request.pitch / previous.request.pitch);
++		if (std::abs(requestHop - request.speed * unitHop) > jumpThreshold && std::abs(requestHop - previousHop) > jumpThreshold)
++		{
++			jumped = true;
++			requestHop = request.speed * unitHop;
++		}
++	}
+ 
+ 	analysis.hopIdeal = requestHop * resampleOperations.input.ratio;
+ 
+@@ -62,8 +81,10 @@
+ 	analysis.speed = analysis.hopIdeal / (1 << log2SynthesisHop);
+ 
+ 	{
++		// A non-zero passthrough promises that every rotation is zero. On a continuous run a passthrough of zero stays
++		// zero (it never again equals the previous grain's), so after a jump it is zero while any rotation still glides.
+ 		passthrough = std::abs(analysis.speed) == 1. ? int(analysis.speed) : 0;
+-		if (continuous && passthrough != previous.passthrough)
++		if (jumped || (continuous && passthrough != previous.passthrough))
+ 			passthrough = 0;
+ 	}
+ 
+--- a/src/Grain.h
++++ b/src/Grain.h
+@@ -39,6 +39,7 @@
+ 
+ 	double requestHop{};
+ 	bool continuous{};
++	bool jumped{}; // the request position jumped: this grain follows on at the nominal hop
+ 	int passthrough{};
+ 	int validBinCount{};
+ 	int muteFrameCountHead{};
+--- a/src/Stretcher.cpp
++++ b/src/Stretcher.cpp
+@@ -12,6 +12,11 @@
+ 
+ namespace Bungee {
+ 
++#ifndef BUNGEE_UNITY_GLIDE_MILLISECONDS
++#	define BUNGEE_UNITY_GLIDE_MILLISECONDS 150
++#endif
++static constexpr int unityGlideMilliseconds = BUNGEE_UNITY_GLIDE_MILLISECONDS;
++
+ Internal::Stretcher::Stretcher(SampleRates sampleRates, int channelCount, int log2SynthesisHopAdjust) :
+ 	Timing(sampleRates, log2SynthesisHopAdjust),
+ 	input(log2SynthesisHop, channelCount, transforms),
+@@ -79,6 +84,12 @@
+ 			grain.phase[i] = Phase::fromRadians(std::arg(x));
+ 		}
+
++		// The rows from validBinCount upwards were never written, or hold an older grain's values. Later grains read them
++		// when more bins become valid (pitch coming down from above 0), as does this grain's copy of the Nyquist rotation.
++		grain.phase.bottomRows(grain.phase.rows() - grain.validBinCount).setZero();
++		grain.energy.bottomRows(grain.energy.rows() - grain.validBinCount).setZero();
++		grain.rotation.bottomRows(grain.rotation.rows() - grain.validBinCount).setZero();
++
+ 		Partials::enumerate(grain.partials, grain.validBinCount, grain.energy);
+
+ 		if (grain.continuous)
+@@ -97,7 +108,9 @@
+ 	{
+ 		BUNGEE_ASSERT1(!grain.passthrough || grain.analysis.speed == grain.passthrough);
+ 
+-		synthesis.synthesise(log2SynthesisHop, grain, grains[1]);
++		// Half a revolution, the largest possible offset, takes unityGlideMilliseconds.
++		const int glideStep = int(std::ceil(0x8000 * 1000. * (1 << log2SynthesisHop) / (double(unityGlideMilliseconds) * sampleRates.output)));
++		synthesis.synthesise(log2SynthesisHop, grain, grains[1], glideStep);
+ 
+ 		BUNGEE_ASSERT2(!grain.passthrough || grain.rotation.topRows(grain.validBinCount).isZero());
+ 
+--- a/src/Synthesis.cpp
++++ b/src/Synthesis.cpp
+@@ -16,7 +16,7 @@
+ struct Synthesis::Temporal
+ {
+ 	template <int index>
+-	static void special(int log2SynthesisHop, Grain &grain, Grain &previous, Eigen::ArrayX<Phase::Type> &delta)
++	static void special(int log2SynthesisHop, Grain &grain, Grain &previous, Synthesis &synthesis)
+ 	{
+ 		typedef Stretch::Time<!!(index & flagReverse0), !!(index & flagReverse1)> StretchTime;
+ 
+@@ -24,13 +24,24 @@
+ 
+ 		BUNGEE_ASSERT1(grain.partials.back().end == grain.validBinCount);
+ 
++		auto &delta = synthesis.delta;
++		// One bin's centre frequency advances by this much per synthesis hop.
++		constexpr int binAdvance = 0x10000 >> -Stretch::Time<false, false>::log2SynthesisHopRevolution;
++
+ 		for (int i = 0; i < grain.partials.size(); ++i)
+ 		{
+ 			const auto peak = grain.partials[i].peak;
+ 
+ 			const Phase::Type offset = StretchTime::offset(grain.phase[peak], previous.phase[peak]);
+ 			const Phase::Type stretched = stretchTime.delta(grain.phase[peak], previous.phase[peak], peak);
+-			delta[i] = previous.rotation[peak] - offset + stretched;
++			Phase::Type advance = stretched;
++			if (grain.jumped)
++				// This grain's audio and the previous one's are from unrelated places: keep the last measured advance. A
++				// bin that none was measured for advances at its centre frequency.
++				advance = Phase::Type(peak * binAdvance + (peak < synthesis.deviationBins ? synthesis.deviation[peak] : 0));
++			else
++				synthesis.nextDeviation[i] = Phase::Type(stretched - peak * binAdvance);
++			delta[i] = previous.rotation[peak] - offset + advance;
+ 			BUNGEE_ASSERT2(!grain.passthrough || !delta[i]);
+ 
+ 			delta[i] -= grain.rotation[peak];
+@@ -38,7 +49,27 @@
+ 	}
+ };
+ 
+-void Synthesis::synthesise(int log2SynthesisHop, Grain &grain, Grain &previous)
++// At speed 1 and pitch 1 an exact copy of the source needs every rotation to be zero, but temporal coherence carries
++// any offset for ever (left by a position jump, or by another speed or pitch). Move each partial's offset towards zero
++// by at most glideStep per grain, the shorter way round: a bounded, temporary frequency shift.
++void Synthesis::glideToUnity(int log2SynthesisHop, Grain &grain, const Grain &previous, int glideStep)
++{
++	if (grain.jumped || grain.request.speed != 1. || grain.request.pitch != 1. || previous.request.speed != 1. || previous.request.pitch != 1.)
++		return;
++	if (grain.analysis.hop != (1 << log2SynthesisHop))
++		return;
++
++	for (int i = 0; i < grain.partials.size(); ++i)
++	{
++		const auto peak = grain.partials[i].peak;
++		const int offset = Phase::Type(grain.rotation[peak] + delta[i]);
++		const int target = offset > glideStep ? offset - glideStep : offset < -glideStep ? offset + glideStep :
++		                                                                                  0;
++		delta[i] = Phase::Type(delta[i] + target - offset);
++	}
++}
++
++void Synthesis::synthesise(int log2SynthesisHop, Grain &grain, Grain &previous, int glideStep)
+ {
+ 	Stretch::Frequency(grain.analysis.speed)(grain.validBinCount, grain.rotation, grain.phase);
+ 	BUNGEE_ASSERT2(!grain.passthrough || grain.rotation.topRows(grain.validBinCount).isZero());
+@@ -52,10 +83,25 @@
+ 			index |= flagReverse1;
+ 
+ 		static constexpr Dispatch<Temporal, 4> dispatch;
+-		dispatch[index](log2SynthesisHop, grain, previous, delta);
++		dispatch[index](log2SynthesisHop, grain, previous, *this);
++
++		if (!grain.jumped)
++		{
++			int n = 0;
++			for (int i = 0; i < grain.partials.size(); ++i)
++				do
++					deviation[n] = nextDeviation[i];
++				while (++n < grain.partials[i].end);
++			deviationBins = n;
++		}
++
++		glideToUnity(log2SynthesisHop, grain, previous, glideStep);
+ 	}
+ 	else
+ 	{
++		// Nothing measured before a reset, a flush or the first grain describes the audio that follows.
++		deviationBins = 0;
++
+ 		for (int i = 0; i < grain.partials.size(); ++i)
+ 			delta[i] = -grain.rotation[grain.partials[i].peak];
+ 	}
+--- a/src/Synthesis.h
++++ b/src/Synthesis.h
+@@ -17,12 +17,26 @@
+ 
+ 	Eigen::ArrayX<Phase::Type> delta;
+ 
++	// Per bin: the last measured phase advance of its partial per synthesis hop, less the bin centre's.
++	Eigen::ArrayX<Phase::Type> deviation;
++	// Per partial, this grain's value of the same.
++	Eigen::ArrayX<Phase::Type> nextDeviation;
++	// Bins from 0 that hold a value from the latest continuous grain that was not a jump; none after a reset.
++	int deviationBins{};
++
+ 	Synthesis(int log2TransformLength)
+ 	{
+ 		Fourier::resize<true>(log2TransformLength, 1, delta);
++		Fourier::resize<true>(log2TransformLength, 1, deviation);
++		Fourier::resize<true>(log2TransformLength, 1, nextDeviation);
++		deviation.setZero();
++		nextDeviation.setZero();
+ 	}
+ 
+-	void synthesise(int log2SynthesisHop, Grain &grain, Grain &previous);
++	// glideStep: the most a carried phase offset moves towards zero per grain at unity, in Phase::Type units.
++	void synthesise(int log2SynthesisHop, Grain &grain, Grain &previous, int glideStep);
++
++	void glideToUnity(int log2SynthesisHop, Grain &grain, const Grain &previous, int glideStep);
+ };
+ 
+ } // namespace Bungee
